@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # <xbar.title>Claude Usage</xbar.title>
-# <xbar.version>v1.2</xbar.version>
+# <xbar.version>v1.3</xbar.version>
 # <xbar.author>Sam Holmes</xbar.author>
 # <xbar.desc>Shows Claude.ai 5-hour and 7-day usage from menu bar</xbar.desc>
 # <xbar.schedule>* * * * *</xbar.schedule>
@@ -8,12 +8,21 @@
 
 import json
 import re
+import subprocess
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".claude-usage" / "config.json"
+# The session key lives only in the login Keychain, never in a file.
+SECURITY_BIN = "/usr/bin/security"
+KEYCHAIN_SERVICE = "claude-usage"
+KEYCHAIN_ACCOUNT = "sessionKey"
+KEYCHAIN_NOT_FOUND = 44
+ADD_COMMAND = (
+    f"security add-generic-password -U -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w"
+)
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -28,6 +37,34 @@ def load_config():
         raise SystemExit(0)
     with open(CONFIG_PATH, encoding="utf-8") as f:
         return json.load(f)
+
+
+def warn(title_color, *lines):
+    print(f"Claude ⚠ | color={title_color}")
+    print("---")
+    for line in lines:
+        print(line)
+
+
+class KeychainError(Exception):
+    pass
+
+
+def read_session_key():
+    """Return the session key from the Keychain. Never logs the key or tool output."""
+    try:
+        result = subprocess.run(
+            [SECURITY_BIN, "find-generic-password",
+             "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise KeychainError("Keychain read failed") from None
+    if result.returncode == KEYCHAIN_NOT_FOUND:
+        return None
+    if result.returncode != 0:
+        raise KeychainError(f"Keychain read failed (code {result.returncode})")
+    return result.stdout.strip() or None
 
 
 def format_reset(iso_str):
@@ -53,12 +90,25 @@ def usage_bar(pct, width=10):
 def main():
     config = load_config()
     org_id = str(config.get("orgId", "")).strip()
-    session_key = str(config.get("sessionKey", "")).strip()
 
-    if not UUID_RE.match(org_id) or not session_key:
-        print("Claude ⚠ | color=red")
-        print("---")
-        print("Set valid orgId (UUID) and sessionKey in config.json | color=red")
+    if "sessionKey" in config:
+        warn("red",
+             f"Remove sessionKey from {CONFIG_PATH} | color=red",
+             "The key is read from the Keychain only.",
+             f"Store it with: {ADD_COMMAND}")
+        return
+    if not UUID_RE.match(org_id):
+        warn("red", "Set a valid orgId (UUID) in config.json | color=red")
+        return
+    try:
+        session_key = read_session_key()
+    except KeychainError as e:
+        warn("orange", f"{e} | color=orange")
+        return
+    if not session_key:
+        warn("red",
+             "No session key in Keychain | color=red",
+             f"Run in Terminal: {ADD_COMMAND}")
         return
 
     url = f"https://claude.ai/api/organizations/{org_id}/usage"
@@ -75,9 +125,9 @@ def main():
             data = json.loads(resp.read())
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
-            print("Claude ⚠ | color=red")
-            print("---")
-            print("Session expired. Update sessionKey in config.json | color=red")
+            warn("red",
+                 "Session expired. Update the key in Keychain | color=red",
+                 f"Run in Terminal: {ADD_COMMAND}")
         else:
             print("Claude ⚠ | color=orange")
             print("---")
